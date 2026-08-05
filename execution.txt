@@ -1,0 +1,2 @@
+scripts/launch-heygen-chrome.sh --port 9333
+HEYGEN_CDP_PORT=9333 streamlit run app.py
