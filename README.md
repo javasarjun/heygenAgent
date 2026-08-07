@@ -4,7 +4,9 @@ Automates HeyGen's [ppt-to-video](https://app.heygen.com/avatar/ppt-to-video)
 form. Pick one or more `.pptx` files from a course folder in a small Streamlit
 UI; the agent drives your **already-open, logged-in Chrome** (via remote
 debugging) to upload each deck, attach your avatar, set the script source to
-the deck's speaker notes, configure the editor, and submit the render.
+the deck's speaker notes, configure the editor, and submit the render. The UI
+can also open a configured HeyGen Projects folder and publish every existing
+Draft found there.
 
 Because it reuses your real browser session over the Chrome DevTools Protocol,
 there's no separate login and no headless/unauthenticated browser.
@@ -59,14 +61,62 @@ Use the sidebar to load or create courses. Once a course has been loaded, use
 **Switch course** to jump back to any remembered course immediately. Tick the
 decks you want, then hit **Process**. Status streams live per file.
 
+### Publish drafts already in HeyGen
+
+Set **HeyGen drafts folder URL** in the course settings, then use **Publish all
+current drafts** near the top of the main page. The agent traverses the complete
+virtualized Draft grid, takes one fixed snapshot of
+that Projects folder, opens only cards whose current status is **Draft**, sets
+the course resolution, and clicks Submit sequentially. It does not run an
+infinite monitor, and it never retries a draft after Submit was clicked.
+
+The normal **Actually submit** toggle also protects this workflow. Turn it off
+to open/configure each draft without clicking Submit. The supplied standalone
+script's folder is the default; changing the URL is saved per course.
+
+### Verify local submitted status
+
+Use **Check submitted decks against HeyGen** before trusting the green local
+submitted count. This read-only audit opens the configured course folder,
+clears status filters, incrementally scrolls the folder's virtualized grid, and
+collects the canonical title from each ProjectCard link's `aria-label`. Results
+distinguish projects that are present, still Draft, failed, ambiguous, or
+clearly missing.
+
+The app only enables **Reset clearly missing decks to pending** after the
+folder DOM reaches a stable bottom with HeyGen's visible **You've reached the
+end** marker. An incomplete check never marks anything missing, and neither does a complete check
+where none of the submitted filenames match (a strong signal that the wrong
+folder URL was configured). A matching Draft should be published with the
+action above, not uploaded again.
+
+### Complete a course until verified
+
+Use **Submit and verify all course decks** for a closed-loop course run. It
+starts with the current progress file (for example, 150/350 submitted), queues
+only the remaining decks, and returns every recoverable pre-Submit failure to
+the queue until the local count reaches the full course total. Speaker-note
+failures stop with a clear action item instead of retrying forever.
+
+Only after every local PPTX is submitted does the workflow scan the complete
+configured HeyGen folder. Exact missing decks are reset to pending, uploaded
+through the normal PPT pipeline, and validated again. A failure after a Submit
+click is reconciled against HeyGen instead of being blindly retried. Existing
+Draft publishing remains a separate action and is never called by course
+completion.
+
 For paced batches, enable **Autopilot** before processing. It caps the run at
 the requested lecture count, spaces each start by the configured interval, and
 saves each result immediately so successful lectures are marked done as soon as
 HeyGen submission completes. With **Process in parallel** enabled, Autopilot
 uses one continuously refilled queue up to the configured simultaneous-tab
 count when the interval is zero. If an interval is configured, it keeps paced
-batches. With parallel processing disabled, Autopilot runs one lecture at a
-time.
+batches. After every complete round, all recoverable failures become the next
+round together; Autopilot never interrupts the current round to focus on one
+failed deck. With parallel processing disabled, each round runs one lecture at
+a time. Once the whole course reaches 100% submitted, Autopilot automatically
+runs the course-folder DOM reconciliation and re-uploads proven-missing decks.
+Post-Submit uncertainty is reconciled rather than blindly retried.
 
 Lectures already marked submitted are protected from accidental reruns: select
 all leaves them unchecked, their deck checkboxes are disabled, and the run step
@@ -99,9 +149,9 @@ course and do not copy the course you were just viewing.
 
 Course progress and render settings are saved inside that course directory as
 `.heygen_progress.json`. That means destination path, resolution, avatar
-position, parallelism, tab-open delay, dry-run, and recursive search are
-restored when you switch back to a course and travel with the course folder if
-you move it.
+position, HeyGen drafts folder URL, parallelism, tab-open delay, dry-run, and
+recursive search are restored when you switch back to a course and travel with
+the course folder if you move it.
 
 ## Command line (no UI)
 
@@ -129,6 +179,7 @@ The main setting you will usually change per presentation is:
 | `HEYGEN_DEFAULT_SCENE_VOICE_SPEED` | `1` | Speed to set before clicking "Update default settings". |
 | `HEYGEN_SUBMIT_DRY_RUN` | `1` | `1` stops before final Submit; set `0` only for real renders. |
 | `HEYGEN_DEST_FOLDERS` | `arjun,ccfa,s8` | HeyGen destination folder path. |
+| `HEYGEN_PUBLISH_FOLDER_URL` | `https://app.heygen.com/projects?folder=…` | Default Projects folder scanned for existing Drafts. |
 
 Low-level avatar overrides are still available when a preset is not enough:
 `HEYGEN_AVATAR_NAME`, `HEYGEN_AVATAR_LOOK_MATCH`, `HEYGEN_AVATAR_LOOK_NAME`,

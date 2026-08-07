@@ -22,10 +22,13 @@ in this file — they are grouped and commented per step.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import queue
 import re
 import threading
 import time
+import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -42,6 +45,7 @@ from logging_setup import get_logger
 
 _LOGGER = get_logger()
 _RUN_LOCK = threading.Lock()
+_DIAG_CONTEXT = threading.local()
 
 StatusFn = Callable[[str, str], None]
 
@@ -73,6 +77,112 @@ def _log(on_status: Optional[StatusFn], pptx: str, msg: str, sink: List[str]):
             on_status(pptx, msg)
         except Exception:
             pass
+
+
+def _diag(pptx: Optional[str], event: str, **fields) -> None:
+    """Write one structured diagnostic record without cluttering the live UI."""
+    deck_path = pptx or getattr(_DIAG_CONTEXT, "pptx", None)
+    payload = {
+        "event": event,
+        "deck": Path(deck_path).name if deck_path else None,
+        **fields,
+    }
+    try:
+        _LOGGER.info("[DIAG] %s", json.dumps(payload, sort_keys=True, default=str))
+    except Exception:
+        pass
+
+
+def _page_state(page: Optional[Page]) -> dict:
+    """Small, safe snapshot of the editor state used in failure diagnostics."""
+    if page is None:
+        return {"page": "none"}
+    try:
+        if page.is_closed():
+            return {"page": "closed"}
+    except Exception:
+        pass
+    try:
+        state = page.evaluate(
+            r"""() => {
+              const visible = el => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const s = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && s.display !== 'none' &&
+                  s.visibility !== 'hidden' && Number(s.opacity || 1) > 0;
+              };
+              const sceneItems = [...document.querySelectorAll('[data-scene-item="true"]')];
+              const active = sceneItems.find(el => {
+                const preview = el.querySelector('[data-pacific-component="TimelineScenePreview"]');
+                return el.getAttribute('aria-selected') === 'true' ||
+                  Boolean(preview && [...preview.classList].some(c => c.includes('outline-current')));
+              });
+              const motion = [...document.querySelectorAll('button[aria-haspopup="menu"]')]
+                .filter(el => visible(el) && /Avatar\s+(III|IV|V)\b/i.test(el.innerText || ''));
+              const se = [...document.querySelectorAll('.moveable-control.moveable-se')]
+                .find(visible);
+              const seRect = se ? se.getBoundingClientRect() : null;
+              return {
+                url: location.href,
+                title: document.title,
+                ready_state: document.readyState,
+                visibility: document.visibilityState,
+                document_has_focus: document.hasFocus(),
+                body_chars: (document.body?.innerText || '').length,
+                viewport: `${innerWidth}x${innerHeight}`,
+                video_title: document.querySelector('input[placeholder="Untitled Video"]')?.value || null,
+                scene_count: sceneItems.length,
+                active_scene_id: active?.getAttribute('data-scene-id') || null,
+                layer_count: document.querySelectorAll('[data-pacific-component="LayerPreviewDisplay"]').length,
+                position_panel_count: document.querySelectorAll('[data-pacific-component="ContextToolbarSection"]').length,
+                visible_motion_controls: motion.map(el => (el.innerText || '').trim()),
+                se_handle: seRect ? {
+                  x: Math.round(seRect.x), y: Math.round(seRect.y),
+                  width: Math.round(seRect.width), height: Math.round(seRect.height)
+                } : null,
+              };
+            }"""
+        )
+    except Exception as exc:
+        return {"page_state_error": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(state, dict):
+        state = {"page_state_error": "snapshot script returned no object"}
+    try:
+        state["geometry"] = {
+            key: _read_field(page, key) for key in ("X", "Y", "W", "H")
+        }
+    except Exception:
+        state["geometry"] = None
+    try:
+        state["avatar_present"] = _editor_avatar_present(page)
+        state["no_avatar_visible"] = _editor_no_avatar_visible(page)
+    except Exception:
+        pass
+    return state
+
+
+def _diag_page(pptx: Optional[str], event: str, page: Optional[Page], **fields) -> None:
+    _diag(pptx, event, **fields, page_state=_page_state(page))
+
+
+def _failure_category(message: str) -> str:
+    text = (message or "").lower()
+    rules = [
+        ("upload_entry", "upload entry screen"),
+        ("avatar_size", "avatar size"),
+        ("default_voice", "default scene voice"),
+        ("voice", "voice failed"),
+        ("motion", "motion"),
+        ("avatar", "avatar"),
+        ("generate", "generate"),
+        ("speaker_notes", "speaker notes"),
+        ("page_closed", "page, context or browser has been closed"),
+    ]
+    for category, marker in rules:
+        if marker in text:
+            return category
+    return "other"
 
 
 def _with_closed_page_hint(e: Exception) -> str:
@@ -198,32 +308,106 @@ def _install_dialog_handler(page: Page):
         pass
 
 
-def _maybe_bring_to_front(page: Page):
-    """Only focus the automation tab when compatibility mode is enabled."""
-    if not config.FOCUS_TABS_DURING_JOB:
-        return
-    try:
-        page.bring_to_front()
-    except Exception:
-        pass
+def _new_background_page(browser, context, timeout_ms: int = 10000) -> Page:
+    """Create a Chrome tab without activating Chrome or requesting OS focus.
 
-
-def _restore_previous_tab(previous_page: Optional[Page], automation_page: Page):
-    """Best-effort undo for Chrome selecting a newly-created automation tab.
-
-    Playwright/CDP cannot reliably ask Chrome which tab was active before
-    `new_page()`, but restoring the page that was last in the context before we
-    created ours keeps normal single-window use calm. This is disabled when
-    `FOCUS_TABS_DURING_JOB` is on because that setting deliberately foregrounds
-    automation tabs for compatibility.
+    Playwright's ``context.new_page()`` may select the new tab. Trying to undo
+    that with ``page.bring_to_front()`` is worse: it brings the entire Chrome
+    application over whatever app the user is currently using. CDP exposes an
+    explicit background flag, so use it and fail closed if Chrome cannot honor
+    the request instead of stealing focus as a fallback.
     """
-    if config.FOCUS_TABS_DURING_JOB or previous_page is None:
-        return
+    session = browser.new_browser_cdp_session()
+    target_id = None
     try:
-        if not previous_page.is_closed() and previous_page != automation_page:
-            previous_page.bring_to_front()
+        result = session.send(
+            "Target.createTarget",
+            {"url": "about:blank", "background": True},
+        )
+        target_id = result.get("targetId")
+        deadline = time.time() + timeout_ms / 1000.0
+        inspected_pages = set()
+        while time.time() < deadline:
+            for page in context.pages:
+                page_key = id(page)
+                if page_key in inspected_pages:
+                    continue
+                page_session = None
+                try:
+                    page_session = context.new_cdp_session(page)
+                    info = page_session.send("Target.getTargetInfo")["targetInfo"]
+                    if info.get("targetId") == target_id:
+                        return page
+                except Exception:
+                    # The page can appear in context.pages just before Chrome is
+                    # ready to attach a page-level CDP session. Keep it eligible
+                    # for the next poll; treating that transient attach failure
+                    # as a completed inspection loses the new target forever.
+                    continue
+                else:
+                    # A successfully inspected non-matching page has a stable
+                    # target id, so it does not need to be probed again.
+                    inspected_pages.add(page_key)
+                finally:
+                    if page_session is not None:
+                        try:
+                            page_session.detach()
+                        except Exception:
+                            pass
+            time.sleep(0.05)
+    except Exception as exc:
+        raise RuntimeError(f"Could not create a background Chrome tab: {exc}") from exc
+    finally:
+        try:
+            session.detach()
+        except Exception:
+            pass
+
+    # Do not fall back to context.new_page(): that is precisely the path that
+    # can activate Chrome. Clean up the orphan target and report the failure.
+    if target_id:
+        cleanup = None
+        try:
+            cleanup = browser.new_browser_cdp_session()
+            cleanup.send("Target.closeTarget", {"targetId": target_id})
+        except Exception:
+            pass
+        finally:
+            if cleanup is not None:
+                try:
+                    cleanup.detach()
+                except Exception:
+                    pass
+    raise RuntimeError("Chrome created a background target, but Playwright did not expose its page.")
+
+
+def _keep_page_active_in_background(page: Page) -> None:
+    """Prevent Chromium from throttling a background HeyGen editor tab.
+
+    Focus emulation affects the document's lifecycle/actionability state only;
+    unlike ``bring_to_front()``, it does not activate Chrome at the OS level.
+    Both protocol calls are best-effort because older Chrome builds may not
+    expose one of them.
+    """
+    session = None
+    try:
+        session = page.context.new_cdp_session(page)
+        try:
+            session.send("Page.setWebLifecycleState", {"state": "active"})
+        except Exception:
+            pass
+        try:
+            session.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception:
+            pass
     except Exception:
         pass
+    finally:
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
 
 
 def _goto_if_needed(page: Page, url: str, timeout: int, wait_after_ms: int = 0) -> bool:
@@ -341,7 +525,6 @@ def _get_heygen_page(browser, on_status, pptx, steps, force_new_tab: bool = Fals
     reuse an existing HeyGen tab when REUSE_EXISTING_TAB is set."""
     contexts = browser.contexts
     context = contexts[0] if contexts else browser.new_context()
-    previous_page = context.pages[-1] if context.pages else None
 
     page = None
     if not force_new_tab and config.REUSE_EXISTING_TAB:
@@ -354,14 +537,13 @@ def _get_heygen_page(browser, on_status, pptx, steps, force_new_tab: bool = Fals
                 continue
 
     if page is None:
-        page = context.new_page()
-        _restore_previous_tab(previous_page, page)
+        page = _new_background_page(browser, context)
 
     _install_dialog_handler(page)
+    _keep_page_active_in_background(page)
+    _diag_page(pptx, "background_page_pre_navigation", page)
     _log(on_status, pptx, f"Navigating to {config.HEYGEN_URL}", steps)
-    _maybe_bring_to_front(page)
     _goto_if_needed(page, config.HEYGEN_URL, config.STEP_TIMEOUT_MS)
-    _restore_previous_tab(previous_page, page)
     # NOTE: HeyGen is a SPA with persistent websocket/polling traffic, so
     # "networkidle" NEVER fires and would hang the full timeout. Do a short,
     # best-effort settle instead; _step_upload then waits for the entry screen.
@@ -370,6 +552,7 @@ def _get_heygen_page(browser, on_status, pptx, steps, force_new_tab: bool = Fals
     except PWTimeout:
         pass
     page.wait_for_timeout(500)
+    _diag_page(pptx, "background_page_post_navigation", page)
     return page
 
 
@@ -394,15 +577,33 @@ def _step_upload(page: Page, pptx_path: str, on_status, steps):
     # Confirmed DOM (PptEntryScreen.tsx): an "Upload a Presentation" EntryCard
     # button plus a persistent hidden <input type="file" class="tw-hidden">.
     # Make sure the entry screen is actually rendered before we act.
+    entry_candidates = [
+        page.get_by_role("button", name=re.compile(r"Upload a Presentation", re.I)),
+        page.get_by_text(re.compile(r"Upload a Presentation", re.I)),
+    ]
+    _diag_page(pptx_path, "upload_entry_wait_start", page)
     try:
-        _first_visible(
-            page,
-            [page.get_by_role("button", name=re.compile(r"Upload a Presentation", re.I)),
-             page.get_by_text(re.compile(r"Upload a Presentation", re.I))],
-            t,
-        )
+        _first_visible(page, entry_candidates, t)
     except PWTimeout:
-        raise RuntimeError("Upload entry screen never appeared (page not ready / not logged in?).")
+        # A newly-created background target can occasionally retain a white
+        # document even though its URL already changed. Reactivate its lifecycle
+        # and reload once before declaring the session/login unavailable.
+        _diag_page(pptx_path, "upload_entry_timeout_before_reload", page)
+        _keep_page_active_in_background(page)
+        try:
+            page.reload(wait_until="domcontentloaded", timeout=t)
+        except Exception:
+            try:
+                page.evaluate("() => window.location.reload()")
+            except Exception:
+                pass
+        page.wait_for_timeout(2500)
+        try:
+            _first_visible(page, entry_candidates, t)
+            _diag_page(pptx_path, "upload_entry_recovered_after_reload", page)
+        except PWTimeout:
+            _diag_page(pptx_path, "upload_entry_failed_after_reload", page)
+            raise RuntimeError("Upload entry screen never appeared after one background reload.")
 
     uploaded = False
 
@@ -1895,10 +2096,22 @@ def _step_default_scene_voice(page: Page, pptx_path: str, on_status, steps):
     _click_with_dom_fallback(_first_visible(page, update_candidates, min(t, 10000)))
     page.wait_for_timeout(1800)
     _log(on_status, pptx_path, "  updated default voice settings from scene 2", steps)
-    _goto_if_needed(page, base + "?panel=scene", t, wait_after_ms=1200)
-    if not _select_scene(page, 0, timeout_ms=min(t, 12000)):
-        raise RuntimeError("Scene 1 could not be re-selected after default scene voice step.")
-    _log(on_status, pptx_path, "  returned to scene 1 after default voice update", steps)
+    # The requested voice/default update is complete at this point. Returning
+    # from the voice route can briefly show HeyGen's full loading screen; that
+    # cleanup race must not invalidate the completed settings. Motion is the
+    # next editor step and already has robust scene-panel recovery of its own.
+    restored = False
+    try:
+        _goto_if_needed(page, base + "?panel=scene", t, wait_after_ms=1200)
+        if _wait_for_scene_panel(page, base, timeout_ms=min(t, 20000)):
+            restored = _select_scene(page, 0, timeout_ms=min(t, 8000))
+    except Exception:
+        restored = False
+    if restored:
+        _log(on_status, pptx_path, "  returned to scene 1 after default voice update", steps)
+    else:
+        _diag_page(pptx_path, "default_voice_scene_restore_deferred", page)
+        _log(on_status, pptx_path, "  scene 1 restore deferred to motion recovery", steps)
 
 
 def _open_motion_menu(page, t: int):
@@ -1908,6 +2121,32 @@ def _open_motion_menu(page, t: int):
         has_text=re.compile(r"Avatar\s+(III|IV|VI|II|IX|XI|V|X|I)\b")
     )
     _click_with_dom_fallback(_first_visible(page, [trigger], t))
+
+
+def _open_motion_menu_with_recovery(page, base: str, scene_index: int, t: int) -> None:
+    """Open Motion Engine, remounting the scene home panel when it is absent."""
+    last_error = None
+    for attempt in range(3):
+        try:
+            _open_motion_menu(page, min(t, 6000))
+            return
+        except Exception as exc:
+            last_error = exc
+        if attempt == 2:
+            break
+        # A scene thumbnail may remain selected while the right-hand home panel
+        # is blank/stale. Round-trip through Layers to force that panel to mount,
+        # then explicitly reselect the intended scene and Avatar & Voice home.
+        try:
+            _open_layer_panel(page, min(t, 5000))
+            page.wait_for_timeout(500)
+            _return_to_scene_list(page, base, t)
+            _select_scene(page, scene_index, timeout_ms=min(t, 8000))
+            _open_avatar_voice_home_panel(page, timeout_ms=min(t, 8000))
+            _wait_for_draft_loading_clear(page, timeout_ms=min(t, 8000))
+        except Exception:
+            pass
+    raise RuntimeError(f"Motion Engine control did not recover: {last_error}")
 
 
 _SCENE_ITEM_SELECTORS = [
@@ -1960,14 +2199,50 @@ def _select_scene(page, index: int, timeout_ms: int = 12000) -> bool:
     scenes, count = _wait_scene_items(page, timeout_ms)
     if count <= index:
         return False
+    sc = scenes.nth(index)
+
+    def is_active(item) -> bool:
+        """Best-effort check for HeyGen's currently selected timeline scene."""
+        try:
+            return bool(item.evaluate(
+                """el => {
+                  const truthy = value => value === 'true' || value === 'page' || value === 'active';
+                  if (truthy(el.getAttribute('aria-selected')) ||
+                      truthy(el.getAttribute('aria-current')) ||
+                      truthy(el.getAttribute('data-selected')) ||
+                      el.getAttribute('data-state') === 'active') return true;
+                  const preview = el.querySelector(
+                    '[data-pacific-component="TimelineScenePreview"]'
+                  );
+                  return Boolean(preview &&
+                    Array.from(preview.classList).some(name =>
+                      name === 'tw-outline-current' || name === 'outline-current'
+                    ));
+                }"""
+            ))
+        except Exception:
+            return False
+
+    # Navigating back to ?panel=scene often activates scene 1 before the strip
+    # becomes safely clickable. Treat that as success instead of failing a
+    # completed editor step on an unnecessary re-click.
+    if is_active(sc):
+        return True
     try:
-        sc = scenes.nth(index)
         sc.scroll_into_view_if_needed()
         _click_with_dom_fallback(sc)
         page.wait_for_timeout(900)
         return True
     except Exception:
-        return False
+        # A click can be committed by the DOM fallback even when Playwright
+        # subsequently reports a detached/background-tab error. Reacquire the
+        # row and accept it if HeyGen now marks the requested scene active.
+        try:
+            page.wait_for_timeout(500)
+            current, current_count = _wait_scene_items(page, min(timeout_ms, 3000))
+            return current_count > index and is_active(current.nth(index))
+        except Exception:
+            return False
 
 
 def _return_to_scene_list(page, base: str, t: int) -> bool:
@@ -2022,6 +2297,7 @@ def _step_motion(page: Page, pptx_path: str, on_status, steps):
     if n == 0:
         n = 1  # single-scene deck with no list; just set the current one
         _log(on_status, pptx_path, "  (no scene list found; setting current scene)", steps)
+    _diag_page(pptx_path, "motion_step_ready", page, detected_scenes=n, scope=scope)
 
     scene_limit = min(n, 1) if first_only else n
     for i in range(scene_limit):
@@ -2029,10 +2305,30 @@ def _step_motion(page: Page, pptx_path: str, on_status, steps):
         if n > 1 and not _select_scene(page, i):
             raise RuntimeError(f"Scene {i+1}/{n} was not selectable for motion.")
 
+        # In first-scene-only mode HeyGen can discard the just-added avatar
+        # while the voice/default-voice panels remount. Motion Engine does not
+        # exist for a No Avatar scene, so restore the avatar before looking for
+        # the control instead of retrying an impossible selector.
+        if first_only and i == 0 and not _editor_avatar_present(page):
+            _diag_page(pptx_path, "motion_avatar_missing", page, scene_index=i)
+            _log(on_status, pptx_path, "  scene 1 avatar missing; restoring before motion", steps)
+            _step_add_editor_avatar(page, pptx_path, on_status, steps)
+            _diag_page(pptx_path, "motion_avatar_restored", page, scene_index=i)
+
         # Open Motion Engine menu and pick the target.
         if not _wait_for_draft_loading_clear(page):
             raise RuntimeError(f"Draft-loading overlay did not clear for motion scene {i+1}/{n}.")
-        _open_motion_menu(page, t)
+        try:
+            _open_motion_menu_with_recovery(page, base, i, t)
+        except Exception as exc:
+            _diag_page(
+                pptx_path,
+                "motion_control_failed",
+                page,
+                scene_index=i,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
         page.wait_for_timeout(500)
         item = page.get_by_role("menuitem", name=item_pat)
         _click_with_dom_fallback(_first_visible(page, [item, page.get_by_text(item_pat)], t))
@@ -2081,6 +2377,11 @@ def _position_size_looks_like_avatar(page) -> bool:
     """True when the open Position & Size panel is for an avatar, not the slide."""
     w = _read_field(page, "W")
     h = _read_field(page, "H")
+    return _dimensions_look_like_avatar(w, h)
+
+
+def _dimensions_look_like_avatar(w: Optional[int], h: Optional[int]) -> bool:
+    """Distinguish avatar geometry from the full-slide image geometry."""
     if w is None or h is None:
         return False
     # Imported avatars are often already small. Editor-added avatars start as a
@@ -2088,6 +2389,25 @@ def _position_size_looks_like_avatar(page) -> bool:
     if w < 1000:
         return True
     return abs(w - h) <= 8 and w < 1600
+
+
+def _wait_position_size_values(page, timeout_ms: int = 5000):
+    """Wait for HeyGen's late-mounted Position & Size inputs.
+
+    The panel shell and resize handles can appear before its controlled W/H
+    inputs. Sampling immediately made a valid avatar layer look absent and was
+    the dominant source of false sizing failures in background tabs.
+    """
+    deadline = time.time() + max(0, timeout_ms) / 1000.0
+    while time.time() < deadline:
+        w = _read_field(page, "W")
+        h = _read_field(page, "H")
+        if w is not None and h is not None:
+            return w, h
+        page.wait_for_timeout(250)
+    w = _read_field(page, "W")
+    h = _read_field(page, "H")
+    return (w, h) if w is not None and h is not None else None
 
 
 def _open_layer_panel(page, t: int):
@@ -2118,6 +2438,13 @@ def _fill_field(page, letter: str, value: int, tol: int = 1, attempts: int = 4) 
             page.wait_for_timeout(650)
             got = _read_field(page, letter)
             if got is not None and abs(got - value) <= tol:
+                _diag(
+                    None,
+                    "field_committed_via_fill",
+                    field=letter,
+                    requested=value,
+                    observed=got,
+                )
                 return True
             inp.click()
             page.keyboard.press("Meta+A")
@@ -2128,10 +2455,60 @@ def _fill_field(page, letter: str, value: int, tol: int = 1, attempts: int = 4) 
             page.wait_for_timeout(650)
             got = _read_field(page, letter)
             if got is not None and abs(got - value) <= tol:
+                _diag(
+                    None,
+                    "field_committed_via_type",
+                    field=letter,
+                    requested=value,
+                    observed=got,
+                )
+                return True
+            # Final background-safe path: update the native input value and
+            # dispatch the same bubbling events React observes. This avoids a
+            # third actionability-dependent mouse/keyboard sequence when the
+            # tab is occluded, while the read-back below still rejects edits
+            # that HeyGen did not commit.
+            inp.evaluate(
+                """(el, value) => {
+                  const old = el.value;
+                  const setter = Object.getOwnPropertyDescriptor(
+                    HTMLInputElement.prototype, 'value'
+                  ).set;
+                  setter.call(el, String(value));
+                  if (el._valueTracker) el._valueTracker.setValue(old);
+                  el.dispatchEvent(new InputEvent('input', {
+                    bubbles: true,
+                    inputType: 'insertText',
+                    data: String(value),
+                  }));
+                  el.dispatchEvent(new Event('change', {bubbles: true}));
+                  el.dispatchEvent(new FocusEvent('blur', {bubbles: true}));
+                }""",
+                value,
+            )
+            page.wait_for_timeout(750)
+            got = _read_field(page, letter)
+            if got is not None and abs(got - value) <= tol:
+                _diag(
+                    None,
+                    "field_committed_via_dom",
+                    field=letter,
+                    requested=value,
+                    observed=got,
+                )
                 return True
         except Exception:
             pass
         page.wait_for_timeout(350)
+    _diag_page(
+        None,
+        "field_commit_failed",
+        page,
+        field=letter,
+        requested=value,
+        observed=_read_field(page, letter),
+        attempts=attempts,
+    )
     return False
 
 
@@ -2176,26 +2553,82 @@ def _drag_resize_avatar(page, target_w: int, target_h: int, tol: int = 2, max_it
     return w is not None and abs(w - target_w) <= tol and abs(h - target_h) <= tol
 
 
+def _set_square_size_by_fields(page, target: int, tol: int = 2) -> bool:
+    """Background-safe fallback for a square avatar's locked W/H fields.
+
+    Recent HeyGen builds preserve a square aspect ratio when either dimension
+    is committed. Try each field and verify both dimensions after every edit;
+    never accept the helper's boolean without reading the resulting geometry.
+    """
+    for letter in ("W", "H"):
+        _fill_field(page, letter, target, tol=tol, attempts=2)
+        w = _read_field(page, "W")
+        h = _read_field(page, "H")
+        if (
+            w is not None and h is not None
+            and abs(w - target) <= tol and abs(h - target) <= tol
+        ):
+            return True
+    return False
+
+
 def _set_wh(page, target: int):
     """Resize the avatar to target x target by DRAGGING (free resize), then set
     X/Y by field. Typing W/H is aspect-locked, so we drag instead. The avatar is
     already selected via the layer panel, so its moveable handles should be on
     the canvas — do NOT click the canvas (that grabs the full-slide image)."""
-    size_ok = _drag_resize_avatar(page, target, target)
-    # Position via fields (X/Y are not aspect-locked).
-    pos_ok = True
-    if config.SET_POSITION:
-        pos_ok = False
-        for _ in range(3):
-            x_ok = _fill_field(page, "X", config.AVATAR_X)
-            y_ok = _fill_field(page, "Y", config.AVATAR_Y)
-            x = _read_field(page, "X")
-            y = _read_field(page, "Y")
-            if x_ok and y_ok and x == config.AVATAR_X and y == config.AVATAR_Y:
-                pos_ok = True
-                break
-            page.wait_for_timeout(600)
-    return size_ok and pos_ok
+    _drag_resize_avatar(page, target, target)
+    w = _read_field(page, "W")
+    h = _read_field(page, "H")
+    size_matches = (
+        w is not None and h is not None
+        and abs(w - target) <= 2 and abs(h - target) <= 2
+    )
+    _diag(
+        None,
+        "avatar_size_after_drag",
+        target=target,
+        observed_w=w,
+        observed_h=h,
+        size_matches=size_matches,
+    )
+    if not size_matches:
+        size_matches = _set_square_size_by_fields(page, target)
+        _diag(
+            None,
+            "avatar_size_after_field_fallback",
+            target=target,
+            size_matches=size_matches,
+        )
+    if not config.SET_POSITION:
+        return size_matches
+
+    # Do not move a failed large resize to the requested bottom-right position:
+    # that can push most of the avatar off-canvas and make the outer retry less
+    # likely to reacquire it.
+    if not size_matches:
+        return False
+
+    # X/Y are not aspect-locked. Keep all edits in the already-selected avatar
+    # panel: closing and reopening here can select the slide or reset a correct
+    # 210x210 avatar to HeyGen's large centered default.
+    for _ in range(3):
+        _fill_field(page, "X", config.AVATAR_X)
+        _fill_field(page, "Y", config.AVATAR_Y)
+        x = _read_field(page, "X")
+        y = _read_field(page, "Y")
+        # The live Position & Size values are authoritative. The drag/fill
+        # helpers can return false after their action was already committed in
+        # a throttled background tab (confirmed by failure screenshots).
+        if (
+            x == config.AVATAR_X and y == config.AVATAR_Y
+        ):
+            return True
+        page.wait_for_timeout(600)
+
+    final_x = _read_field(page, "X")
+    final_y = _read_field(page, "Y")
+    return final_x == config.AVATAR_X and final_y == config.AVATAR_Y
 
 
 def _click_avatar_image(page) -> bool:
@@ -2283,7 +2716,11 @@ def _open_avatar_dialog(page, t: int) -> bool:
     """Open the AVATAR image dialog on the CURRENT scene (Position & Size with
     W < 1000). Uses the buggy-UI sequence: clicking the canvas/avatar layer does
     nothing until the slide layer's dialog has been opened+closed once."""
-    if _ps_section(page).count() > 0 and _position_size_looks_like_avatar(page):
+    existing = (
+        _wait_position_size_values(page, timeout_ms=1000)
+        if _ps_section(page).count() > 0 else None
+    )
+    if existing and _dimensions_look_like_avatar(*existing):
         return True
     if _open_layer_panel(page, t).count() == 0:
         return False
@@ -2297,10 +2734,11 @@ def _open_avatar_dialog(page, t: int) -> bool:
             break
         try:
             _click_with_dom_fallback(ll.nth(i))
-            page.wait_for_timeout(1300)
         except Exception:
             continue
-        if _ps_section(page).count() > 0:
+        # Background editor panels commonly take 2-4 seconds to mount. Wait for
+        # the controlled values instead of sampling after a fixed 1.3 seconds.
+        if _wait_position_size_values(page, timeout_ms=min(t, 6000)):
             _close_image_dialog(page)
             primed = True
             break
@@ -2315,10 +2753,10 @@ def _open_avatar_dialog(page, t: int) -> bool:
             break
         try:
             _click_with_dom_fallback(ll.nth(i))
-            page.wait_for_timeout(1300)
         except Exception:
             continue
-        if _position_size_looks_like_avatar(page):
+        dimensions = _wait_position_size_values(page, timeout_ms=min(t, 6000))
+        if dimensions and _dimensions_look_like_avatar(*dimensions):
             return True
         _close_image_dialog(page)
     return False
@@ -2401,20 +2839,51 @@ def _step_size(page: Page, pptx_path: str, on_status, steps):
                 _log(on_status, pptx_path, f"  scene {i+1}/{scene_count}: scene item not selectable", steps)
                 continue
         try:
+            _diag(
+                pptx_path,
+                "avatar_size_scene_start",
+                scene_index=i,
+                scene_count=scene_count,
+                target=target,
+            )
             if _select_avatar_layer_and_size(page, target, t):
                 ok += 1
                 pos = ""
                 if config.SET_POSITION:
                     pos = f", X/Y -> {_read_field(page, 'X')}/{_read_field(page, 'Y')}"
                 _log(on_status, pptx_path, f"  scene {i+1}/{scene_count}: avatar W/H -> {target}{pos}", steps)
+                _diag(
+                    pptx_path,
+                    "avatar_size_scene_success",
+                    scene_index=i,
+                    target=target,
+                )
                 _close_image_dialog(page)
             else:
                 pos = ""
                 if config.SET_POSITION:
-                    pos = f" (X/Y read {_read_field(page, 'X')}/{_read_field(page, 'Y')})"
+                    pos = (
+                        f" (W/H read {_read_field(page, 'W')}/{_read_field(page, 'H')}, "
+                        f"X/Y read {_read_field(page, 'X')}/{_read_field(page, 'Y')})"
+                    )
                 _log(on_status, pptx_path, f"  scene {i+1}/{scene_count}: avatar size/position failed{pos}", steps)
+                _diag_page(
+                    pptx_path,
+                    "avatar_size_scene_failed",
+                    page,
+                    scene_index=i,
+                    target=target,
+                )
                 _close_image_dialog(page)
         except Exception as e:
+            _diag_page(
+                pptx_path,
+                "avatar_size_scene_exception",
+                page,
+                scene_index=i,
+                target=target,
+                error=f"{type(e).__name__}: {e}",
+            )
             _log(on_status, pptx_path, f"  scene {i+1}/{scene_count}: size failed ({e})", steps)
     if ok != scene_limit:
         raise RuntimeError(f"Sized avatar on {ok}/{scene_limit} targeted scene(s).")
@@ -2578,8 +3047,8 @@ def _set_resolution(page: Page, resolution: str, timeout: int):
     """Pick the target resolution in the Generate dialog.
 
     The resolution control is an animated portal popover. If background tabs
-    stop rendering it reliably, HEYGEN_FOCUS_TABS_DURING_JOB=1 can opt back
-    into foregrounding before each retry.
+    stop rendering it reliably, use DOM fallbacks rather than foregrounding
+    Chrome and interrupting the user's work.
     """
     res_pat = re.compile(rf"^\s*{re.escape(resolution)}\s*$", re.I)
     res_combo = page.get_by_role("combobox").filter(
@@ -2597,7 +3066,6 @@ def _set_resolution(page: Page, resolution: str, timeout: int):
 
     last_err = None
     for _ in range(4):
-        _maybe_bring_to_front(page)
         page.wait_for_timeout(300)
         try:
             _first_visible(page, [res_combo], 8000).click()
@@ -2636,10 +3104,8 @@ def _step_generate(page: Page, pptx_path: str, on_status, steps):
     t = config.STEP_TIMEOUT_MS
     _log(on_status, pptx_path, "Step 7: generate/submit", steps)
 
-    # Some HeyGen popovers are animated portals. By default we avoid stealing
-    # focus so the user can keep working; opt in to foregrounding only if those
-    # popovers become flaky in background tabs.
-    _maybe_bring_to_front(page)
+    # Some HeyGen popovers are animated portals. Keep the job in the background;
+    # DOM fallbacks handle throttled tabs without activating Chrome.
     page.wait_for_timeout(300)
 
     # 1. Open the submit dialog.
@@ -2654,7 +3120,6 @@ def _step_generate(page: Page, pptx_path: str, on_status, steps):
     # 3. Destination folder: open the "Save to" picker. Target the button by its
     #    "Save to" LABEL, not its current value — HeyGen remembers the last-used
     #    folder, so the button text isn't always "My Projects".
-    _maybe_bring_to_front(page)
     save_to = page.locator('xpath=//*[normalize-space(text())="Save to"]/following::*[@role="button"][1]')
     _first_visible(page, [
         save_to,
@@ -2724,6 +3189,7 @@ def _step_generate(page: Page, pptx_path: str, on_status, steps):
     if config.SUBMIT_DRY_RUN:
         _log(on_status, pptx_path, "  DRY RUN — not clicking Submit", steps)
         return
+    _log(on_status, pptx_path, "  clicking Submit", steps)
     _first_visible(page, [page.get_by_role("button", name=re.compile(r"^\s*Submit\s*$", re.I))], t).click()
     page.wait_for_timeout(2500)
     _log(on_status, pptx_path, "  ✅ submitted", steps)
@@ -2732,7 +3198,7 @@ def _step_generate(page: Page, pptx_path: str, on_status, steps):
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
-def _dump_failure(page: Page, pptx_path: str, steps: List[str]):
+def _dump_failure(page: Page, pptx_path: str, steps: List[str]) -> Optional[str]:
     """Save a screenshot + HTML of the current page for debugging."""
     try:
         import datetime as _dt
@@ -2752,8 +3218,9 @@ def _dump_failure(page: Page, pptx_path: str, steps: List[str]):
             f"url: {page.url}\n\n" + "\n".join(steps)
         )
         steps.append(f"  (failure dump saved: {base}.png / .html)")
+        return str(base)
     except Exception:
-        pass
+        return None
 
 
 def _close_job_page(page: Optional[Page], pptx_path: str, on_status: Optional[StatusFn], steps: List[str]):
@@ -2773,16 +3240,57 @@ def _close_job_page(page: Optional[Page], pptx_path: str, on_status: Optional[St
 
 def run_job(page: Page, pptx_path: str, on_status: Optional[StatusFn] = None) -> JobResult:
     steps: List[str] = []
+    job_started = time.monotonic()
+    _DIAG_CONTEXT.pptx = pptx_path
+    _diag(
+        pptx_path,
+        "job_started",
+        avatar_profile=config.AVATAR_PROFILE,
+        avatar_scenes=getattr(config, "AVATAR_SCENES", "all"),
+        tile_size_px=config.TILE_SIZE_PX,
+        set_position=config.SET_POSITION,
+        avatar_x=config.AVATAR_X,
+        avatar_y=config.AVATAR_Y,
+        editor_step_attempts=config.EDITOR_STEP_ATTEMPTS,
+        submit_dry_run=config.SUBMIT_DRY_RUN,
+    )
 
     def run_editor_step(label: str, step):
         attempts = max(1, int(config.EDITOR_STEP_ATTEMPTS))
         last_error = None
         for attempt in range(1, attempts + 1):
+            attempt_started = time.monotonic()
+            _diag(
+                pptx_path,
+                "editor_step_attempt_started",
+                step=label,
+                attempt=attempt,
+                attempts=attempts,
+            )
             try:
                 step(page, pptx_path, on_status, steps)
+                _diag(
+                    pptx_path,
+                    "editor_step_attempt_succeeded",
+                    step=label,
+                    attempt=attempt,
+                    attempts=attempts,
+                    duration_s=round(time.monotonic() - attempt_started, 3),
+                )
                 return
             except Exception as e:
                 last_error = e
+                _diag_page(
+                    pptx_path,
+                    "editor_step_attempt_failed",
+                    page,
+                    step=label,
+                    attempt=attempt,
+                    attempts=attempts,
+                    duration_s=round(time.monotonic() - attempt_started, 3),
+                    error_type=type(e).__name__,
+                    error=_with_closed_page_hint(e),
+                )
                 if attempt >= attempts:
                     break
                 _log(
@@ -2825,10 +3333,28 @@ def run_job(page: Page, pptx_path: str, on_status: Optional[StatusFn] = None) ->
         run_editor_step("Avatar size", _step_size)  # size auto-sets radius (=size/2)
         _step_generate(page, pptx_path, on_status, steps)
         _log(on_status, pptx_path, "✅ Done", steps)
+        _diag(
+            pptx_path,
+            "job_succeeded",
+            duration_s=round(time.monotonic() - job_started, 3),
+            completed_steps=len(steps),
+        )
+        _DIAG_CONTEXT.pptx = None
         return JobResult(pptx=pptx_path, ok=True, message="Submitted", steps=steps)
     except Exception as e:
-        _dump_failure(page, pptx_path, steps)
+        failure_dump = _dump_failure(page, pptx_path, steps)
         failure_message = _with_closed_page_hint(e)
+        _diag_page(
+            pptx_path,
+            "job_failed",
+            page,
+            duration_s=round(time.monotonic() - job_started, 3),
+            completed_steps=len(steps),
+            error_type=type(e).__name__,
+            error=failure_message,
+            failure_category=_failure_category(failure_message),
+            failure_dump=failure_dump,
+        )
         msg = f"❌ Failed: {failure_message}"
         # WARNING level so failures still surface on the (quiet) console.
         try:
@@ -2836,6 +3362,7 @@ def run_job(page: Page, pptx_path: str, on_status: Optional[StatusFn] = None) ->
         except Exception:
             pass
         _log(on_status, pptx_path, msg, steps)
+        _DIAG_CONTEXT.pptx = None
         return JobResult(pptx=pptx_path, ok=False, message=failure_message, steps=steps)
 
 
@@ -2860,19 +3387,18 @@ def _run_deck_isolated(pptx_path: str, on_status: Optional[StatusFn]) -> JobResu
                     f"(--remote-debugging-port={config.CDP_PORT}?): {e}"
             )
             context = browser.contexts[0] if browser.contexts else browser.new_context()
-            previous_page = context.pages[-1] if context.pages else None
-            page = context.new_page()  # its own fresh tab
+            page = _new_background_page(browser, context)  # its own fresh tab
             try:
-                _restore_previous_tab(previous_page, page)
                 _install_dialog_handler(page)
+                _keep_page_active_in_background(page)
                 _log(on_status, pptx_path, f"Opening new tab → {config.HEYGEN_URL}", steps)
                 _goto_if_needed(page, config.HEYGEN_URL, config.STEP_TIMEOUT_MS)
-                _restore_previous_tab(previous_page, page)
                 try:
                     page.wait_for_load_state("networkidle", timeout=6000)
                 except PWTimeout:
                     pass
                 page.wait_for_timeout(400)
+                _diag_page(pptx_path, "isolated_page_post_navigation", page)
                 res = run_job(page, pptx_path, on_status)
                 res.steps = steps + res.steps
                 return res
@@ -2880,6 +3406,14 @@ def _run_deck_isolated(pptx_path: str, on_status: Optional[StatusFn]) -> JobResu
                 _close_job_page(page, pptx_path, on_status, steps)
     except Exception as e:
         failure_message = _with_closed_page_hint(e)
+        _diag_page(
+            pptx_path,
+            "isolated_job_failed",
+            page,
+            error_type=type(e).__name__,
+            error=failure_message,
+            failure_category=_failure_category(failure_message),
+        )
         _log(on_status, pptx_path, f"❌ Failed: {failure_message}", steps)
         return JobResult(pptx=pptx_path, ok=False, message=failure_message, steps=steps)
 
@@ -3006,6 +3540,27 @@ def autopilot_batches(paths, parallel: bool, max_workers: int, interval_seconds:
     return [paths[i:i + batch_size] for i in range(0, len(paths), batch_size)]
 
 
+def autopilot_retry_paths(results: List[JobResult]) -> List[str]:
+    """Build the next Autopilot round after the current round is complete.
+
+    Preserve round order and include every recoverable failure exactly once.
+    Speaker-note failures require a file fix, and any result that reached the
+    explicit Submit marker must be reconciled instead of blindly retried.
+    """
+    retry: List[str] = []
+    seen = set()
+    for result in results:
+        if result.ok or result.pptx in seen:
+            continue
+        if "speaker notes" in result.message.casefold():
+            continue
+        if any("clicking Submit" in step for step in result.steps):
+            continue
+        seen.add(result.pptx)
+        retry.append(result.pptx)
+    return retry
+
+
 def process_files(
     paths: List[str],
     on_status: Optional[StatusFn] = None,
@@ -3025,8 +3580,12 @@ def process_files(
     on_result: optional callback invoked on the calling thread as each deck
     finishes, useful for persisting long-running Autopilot progress immediately.
     """
+    paths = list(paths)
+    run_id = uuid.uuid4().hex[:12]
+    batch_started = time.monotonic()
     if not _RUN_LOCK.acquire(blocking=False):
         msg = "Another HeyGen run is already active; refusing to start a second loop."
+        _diag(None, "batch_rejected", run_id=run_id, deck_count=len(paths), error=msg)
         for path in paths:
             _log(on_status, path, f"❌ Failed: {msg}", [])
         return [JobResult(pptx=path, ok=False, message=msg) for path in paths]
@@ -3038,15 +3597,66 @@ def process_files(
         if tab_open_delay_seconds is None:
             tab_open_delay_seconds = config.TAB_OPEN_DELAY_SECONDS
 
+        effective_workers = max(1, min(int(max_workers), max(1, len(paths))))
+        _diag(
+            None,
+            "batch_started",
+            run_id=run_id,
+            deck_count=len(paths),
+            parallel=bool(parallel and len(paths) > 1),
+            max_workers=effective_workers,
+            tab_open_delay_seconds=float(tab_open_delay_seconds),
+            avatar_profile=config.AVATAR_PROFILE,
+            avatar_scenes=getattr(config, "AVATAR_SCENES", "all"),
+            tile_size_px=config.TILE_SIZE_PX,
+            submit_dry_run=config.SUBMIT_DRY_RUN,
+        )
         if parallel and len(paths) > 1:
-            return _process_parallel(
+            results = _process_parallel(
                 paths,
                 on_status,
-                max(1, min(max_workers, len(paths))),
+                effective_workers,
                 tab_open_delay_seconds,
                 on_result,
             )
-        return _process_sequential(paths, on_status, on_result)
+        else:
+            results = _process_sequential(paths, on_status, on_result)
+
+        succeeded = sum(1 for result in results if result.ok)
+        failed = len(results) - succeeded
+        categories = Counter(
+            _failure_category(result.message) for result in results if not result.ok
+        )
+        summary = {
+            "run_id": run_id,
+            "duration_s": round(time.monotonic() - batch_started, 3),
+            "total": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "success_rate_pct": round(100.0 * succeeded / len(results), 1) if results else 100.0,
+            "failure_categories": dict(sorted(categories.items())),
+        }
+        _diag(None, "batch_finished", **summary)
+        summary_text = (
+            f"BATCH SUMMARY run_id={run_id} success={succeeded}/{len(results)} "
+            f"({summary['success_rate_pct']}%) duration={summary['duration_s']}s "
+            f"failure_categories={summary['failure_categories']}"
+        )
+        if failed:
+            _LOGGER.warning(summary_text)
+        else:
+            _LOGGER.info(summary_text)
+        return results
+    except Exception as e:
+        _diag(
+            None,
+            "batch_crashed",
+            run_id=run_id,
+            duration_s=round(time.monotonic() - batch_started, 3),
+            error_type=type(e).__name__,
+            error=str(e),
+        )
+        raise
     finally:
         _RUN_LOCK.release()
 

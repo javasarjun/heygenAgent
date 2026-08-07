@@ -95,6 +95,17 @@ def _configure() -> logging.Logger:
         if _configured:                       # re-check inside the lock
             return logger
 
+        # Streamlit can reload this module while preserving logging's global
+        # Logger object. In that case the module flag resets but the old file
+        # and console handlers remain, causing every line to be emitted twice.
+        # This logger is private to the app, so replace its handlers atomically.
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
+
         logger.setLevel(logging.DEBUG)        # handlers do the real filtering
         logger.propagate = False              # don't double-log via root
 

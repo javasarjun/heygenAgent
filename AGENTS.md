@@ -30,6 +30,8 @@ Core app/runtime:
 | --- | --- |
 | `app.py` | Streamlit UI, `layout="wide"`. **Sidebar**: course picker (recent-courses dropdown, directory input, "+ Create a new course" form, collapsed "App config") and, once a course is loaded, its "⚙️ Course settings" (destination path, resolution, parallel/workers, dry-run, recursive — auto-saved per course). **Main area**: stats row (`st.metric` × 4: total/submitted/remaining/failed) + progress bar, the deck picker (grouped by section, ✅/⚠️ status badges, "select whole section", per-deck "Mark done"/"Unmark"), the run button, and results. See "Course loading / progress tracking" for the sidebar's load-gate mechanics. Entry: `streamlit run app.py`. |
 | `heygen_automation.py` | Core CDP automation (~1300 lines). Public entry `process_files()` → `_process_parallel()` / `_process_sequential()` → `_run_deck_isolated()` (parallel) or `_get_heygen_page()` (sequential) → `run_job()` → the `_step_*` pipeline. See "Pipeline / step order" and "Codebase map" below. |
+| `heygen_publish.py` | One-pass publisher for Draft cards already inside a HeyGen Projects folder. `publish_folder_drafts()` opens a background CDP tab, incrementally traverses the complete virtualized grid, snapshots exact `Draft` cards, opens each editor sequentially, sets the configured resolution, and clicks Submit unless dry-run is on. It intentionally does not poll forever or retry after Submit. The Streamlit action and folder URL are configured per course. |
+| `heygen_recovery.py` | Closed-loop course completion and upload reconciliation. `complete_course_until_verified()` retries every recoverable non-submitted deck until the local course reaches total submitted, then calls `recover_missing_uploads()` to run a proven-complete HeyGen folder audit and re-upload exact missing files. Post-Submit uncertainty is reconciled rather than blindly retried. It never calls the separate Draft publisher. |
 | `config.py` | All settings, every one env-overridable (`HEYGEN_*`). Single source of truth for CDP endpoint, avatar identity, voice/motion/size/position targets, parallelism, submit/dry-run, logging. Read at import time by `app.py` and mutated at runtime by the UI before calling `process_files`. |
 | `progress.py` | Per-course submission-progress AND per-course submit/render settings, both in `.heygen_progress.json` written INSIDE the course dir. `load_progress`/`save_progress`, `rel_key` (portable POSIX-relative deck key), `get_status`/`set_status`/`mark_submitted`/`mark_failed`/`unmark`, `summary` (submitted/total counts), `get_settings`/`set_settings`/`DEFAULT_SETTINGS` (destination path, resolution, parallel/workers, dry-run, recursive — see "Course loading / progress tracking"). Used by `app.py`'s Load-course flow, the "+ Create a new course" form, the Submit/render controls, and the run-results handler. |
 | `app_state.py` | Persistent APP-level settings — NOT per-course (that's `progress.py`). Remembers `last_course_dir`, a capped/deduped `recent_course_dirs` list, and optional `course_names` labels in `.heygen_app_state.json` next to `app.py`, so a Streamlit restart (which wipes `st.session_state`) doesn't reset the course picker to empty. `load`/`remember_course`/`forget_course`/`display_name`. See "Course loading / progress tracking" below. |
@@ -115,6 +117,71 @@ raise, so one bad deck doesn't kill a batch.
   reuses/resets one tab).
 
 Results come back as `List[JobResult]` in input order regardless of path.
+
+### Existing-draft publishing workflow
+
+This is separate from the PPT upload pipeline above. The main page's
+**Publish existing HeyGen drafts** action calls
+`heygen_publish.publish_folder_drafts()` with the course's saved
+`publish_folder_url`, resolution, and submit/dry-run setting. It takes a single
+complete virtual-grid snapshot of `[data-pacific-component="ProjectCard"]` cards that contain an exact
+`Draft` label, then processes those editor URLs sequentially:
+
+1. Open the draft editor and wait for an enabled Generate button.
+2. Open Generate and set the course resolution using the core automation's
+   proven resolution selector.
+3. In dry-run mode, stop before Submit and close the modal.
+4. Otherwise click Submit once and report the result. Never automatically retry
+   after that click; a timeout could still represent an accepted render.
+
+The default folder came from `open_heygen_convert_to_published.py` and can be
+overridden with `HEYGEN_PUBLISH_FOLDER_URL` or the per-course sidebar setting.
+The workflow uses one background tab and respects `CLOSE_TABS_AFTER_JOB`.
+
+### Submitted-status reconciliation
+
+The main page's **Verify submitted decks in HeyGen** action is read-only. It
+calls `scan_course_folder_dom()` to open the configured course folder, clear
+status filters, and incrementally scroll the virtualized grid. Every mounted
+ProjectCard's `a[aria-label][href*="/create-v4/"]` is accumulated until the
+stable bottom and visible "You've reached the end" marker are both observed.
+It then calls `audit_submitted_decks()` to compare exact normalized HeyGen title
+aliases. Exact conservative matches are used;
+punctuation, underscores, case, accents, and `.pptx` are normalized, but fuzzy
+matches are not accepted.
+
+Audit results are `verified`, `draft`, `failed`, `missing`, `ambiguous`, or
+`unverified`. `missing` is only possible when the folder DOM reached the end
+marker AND at least one submitted filename matched a project in the folder
+(the folder-identity anchor). The UI only
+enables resetting those clearly missing keys to pending; Draft matches are
+never reset because that would cause a duplicate upload. If the debug Chrome
+is signed out of HeyGen, the scanner raises a clear login error instead of
+reporting zero cards.
+
+### Closed-loop course completion
+
+The main page's **Complete course until verified** action calls
+`heygen_recovery.complete_course_until_verified()`. It ignores the manual deck
+selection and operates on the complete loaded course: already-submitted keys
+are skipped, every other valid PPTX is processed, and recoverable failures are
+placed back into the queue. The HeyGen folder audit is gated until every local
+key is `submitted`. It then resets only proven `missing` keys, uploads those
+files through `heygen_automation.process_files()`, and performs a final full
+folder audit. A failure after the explicit `clicking Submit` marker is scanned
+for repeatedly and is never blindly retried. Speaker-note failures and
+persistent post-Submit ambiguity stop as explicit blocked items.
+
+This workflow does **not** call `publish_folder_drafts()`; Draft publishing
+remains a separate user action.
+
+Autopilot uses the same completion semantics for its selected queue but keeps
+round boundaries: it processes every path in the current round, saves successes
+immediately, then constructs the next round from all recoverable failures in
+their original order. It never pauses the round to retry one deck. If the queue
+completion brings the entire loaded course to 100% submitted, Autopilot calls
+`recover_missing_uploads()` for the final folder-DOM reconciliation. If other
+course decks remain pending, it reports that reconciliation is deferred.
 
 ## Course loading / progress tracking
 
@@ -562,6 +629,8 @@ Step 8 — Generate / Submit (`_step_generate`, `SubmitModalSelectors.tsx`):
 - `python -m venv venv && source venv/bin/activate && pip install -r requirements.txt`
   then `python -m playwright install chromium` (driver libs).
 - UI: `streamlit run app.py`. CLI: `python heygen_automation.py deck1.pptx [deck2 ...]`.
+- Existing drafts: configure **HeyGen drafts folder URL** in the UI and use
+  **Publish all current drafts** (or its dry-run variant).
 - Course dir default: `~/Desktop/sucess_plan/CCA-F` (UI searches subfolders).
 
 ## House rules for editing this harness

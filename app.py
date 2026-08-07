@@ -25,6 +25,8 @@ import streamlit as st
 import app_state
 import config
 import heygen_automation as agent
+import heygen_publish as publisher
+import heygen_recovery as recovery
 import pptx_notes
 import progress
 from logging_setup import log_path
@@ -75,6 +77,22 @@ def _reload_agent_for_run():
     global agent
     agent = importlib.reload(agent)
     return agent
+
+
+def _reload_publisher_for_run():
+    """Pick up publisher edits in an already-running Streamlit process."""
+    global publisher
+    publisher = importlib.reload(publisher)
+    return publisher
+
+
+def _reload_recovery_for_run():
+    """Reload the closed-loop course workflow and its browser dependencies."""
+    global agent, publisher, recovery
+    agent = importlib.reload(agent)
+    publisher = importlib.reload(publisher)
+    recovery = importlib.reload(recovery)
+    return recovery
 
 st.set_page_config(page_title="HeyGen PPT → Video Agent", page_icon="🎬", layout="wide")
 
@@ -249,6 +267,7 @@ def _seed_course_settings_controls(course_dir: Path, settings: dict):
         return
     resolution = settings["resolution"] if settings["resolution"] in _RES_OPTIONS else _RES_OPTIONS[0]
     st.session_state["set_dest_subpath"] = settings["dest_subpath"]
+    st.session_state["set_publish_folder_url"] = settings["publish_folder_url"]
     st.session_state["set_resolution"] = resolution
     st.session_state["set_parallel"] = settings["parallel"]
     st.session_state["set_max_workers"] = min(6, max(1, int(settings["max_workers"])))
@@ -276,6 +295,10 @@ def _new_course_settings_from_form() -> dict:
             ).split("/")
             if s.strip()
         ),
+        "publish_folder_url": st.session_state.get(
+            "new_course_publish_folder_url",
+            progress.DEFAULT_SETTINGS["publish_folder_url"],
+        ).strip(),
         "resolution": resolution,
         "parallel": st.session_state.get("new_course_parallel", progress.DEFAULT_SETTINGS["parallel"]),
         "max_workers": st.session_state.get(
@@ -315,6 +338,9 @@ def _new_course_settings_from_form() -> dict:
 
 def _reset_new_course_form_settings():
     st.session_state["new_course_dest_subpath"] = progress.DEFAULT_SETTINGS["dest_subpath"]
+    st.session_state["new_course_publish_folder_url"] = progress.DEFAULT_SETTINGS[
+        "publish_folder_url"
+    ]
     st.session_state["new_course_resolution"] = progress.DEFAULT_SETTINGS["resolution"]
     st.session_state["new_course_parallel"] = progress.DEFAULT_SETTINGS["parallel"]
     st.session_state["new_course_max_workers"] = progress.DEFAULT_SETTINGS["max_workers"]
@@ -415,6 +441,11 @@ with st.sidebar:
             "Destination path (under arjun)",
             key="new_course_dest_subpath",
             help="Saved only for this new course.",
+        )
+        st.text_input(
+            "HeyGen drafts folder URL",
+            key="new_course_publish_folder_url",
+            help="Projects folder whose existing Draft cards can be batch-published.",
         )
         st.selectbox(
             "Resolution",
@@ -547,6 +578,11 @@ with st.sidebar:
         help="Folder path under 'arjun', slash-separated, e.g. 'ccfa/s8'. "
              "Each segment must be expandable in HeyGen's 'Save to' folder tree.",
     )
+    publish_folder_url = st.text_input(
+        "HeyGen drafts folder URL",
+        key="set_publish_folder_url",
+        help="Paste the Projects folder URL containing drafts to publish, or just its folder id.",
+    )
     resolution = st.selectbox(
         "Resolution", _RES_OPTIONS,
         key="set_resolution",
@@ -590,8 +626,11 @@ with st.sidebar:
                 else "."
             )
         )
-    really_submit = st.toggle("Actually submit", key="set_really_submit",
-                              help="Off = dry run (does everything except the final Submit click).")
+    really_submit = st.toggle(
+        "Actually submit",
+        key="set_really_submit",
+        help="Controls both presentation processing and draft publishing. Off stops before every final Submit click.",
+    )
     if not really_submit:
         st.caption("🧪 Dry run: jobs are configured but NOT submitted.")
     close_tabs_after_job = st.toggle(
@@ -599,24 +638,18 @@ with st.sidebar:
         value=config.CLOSE_TABS_AFTER_JOB,
         help="On keeps Chrome memory low by closing tabs after success or failure.",
     )
-    focus_tabs_during_job = st.toggle(
-        "Focus automation tabs",
-        value=config.FOCUS_TABS_DURING_JOB,
-        help="On makes HeyGen tabs visible/active. Off lets you keep working elsewhere.",
-    )
     st.caption(
         ("Tabs close after each job" if close_tabs_after_job else "Tabs stay open after each job")
-        + " · "
-        + ("automation tabs will take focus" if focus_tabs_during_job else "automation stays in background when possible")
+        + " · automation tabs stay in the background"
     )
 
     # Apply submit settings to config (read at run time by the agent).
     _dest_segments = [s.strip() for s in dest_subpath.split("/") if s.strip()]
     config.DEST_FOLDERS = ["arjun"] + _dest_segments
+    config.PUBLISH_FOLDER_URL = publish_folder_url.strip()
     config.RESOLUTION = resolution
     config.SUBMIT_DRY_RUN = not really_submit
     config.CLOSE_TABS_AFTER_JOB = close_tabs_after_job
-    config.FOCUS_TABS_DURING_JOB = focus_tabs_during_job
     config.TAB_OPEN_DELAY_SECONDS = float(tab_open_delay_seconds)
     avatar_position_key = _AVATAR_POSITION_OPTIONS[avatar_position_label]["key"]
     avatar_scenes = _AVATAR_SCENE_OPTIONS[avatar_scene_label]
@@ -629,6 +662,7 @@ with st.sidebar:
     # immediately (no separate "Save" button/step).
     _current_settings = {
         "dest_subpath": "/".join(_dest_segments),
+        "publish_folder_url": publish_folder_url.strip(),
         "resolution": resolution,
         "parallel": parallel,
         "max_workers": max_workers,
@@ -647,11 +681,207 @@ with st.sidebar:
 # Stats
 # --------------------------------------------------------------------------- #
 pptx_files = [Path(p) for p in st.session_state.pptx_files]
+all_file_keys = [progress.rel_key(dir_path, path) for path in pptx_files]
+submitted_file_keys = [
+    key for key in all_file_keys
+    if progress.get_status(data, key)["status"] == "submitted"
+]
+
+st.subheader("🔎 Verify submitted decks in HeyGen")
+st.caption(
+    "Read-only check: scrolls this course's configured HeyGen folder to its visible "
+    "end marker and compares each ProjectCard aria-label with local PPTX filenames."
+)
+audit_status_box = st.empty()
+audit_context = (
+    str(dir_path),
+    publish_folder_url.strip(),
+    tuple(sorted(submitted_file_keys)),
+)
+stored_audit = st.session_state.get("_submission_audit")
+if stored_audit and stored_audit.get("context") != audit_context:
+    st.session_state.pop("_submission_audit", None)
+    stored_audit = None
+
+audit_button = st.button(
+    f"🔎 Check {len(submitted_file_keys)} submitted deck(s) against HeyGen",
+    disabled=not submitted_file_keys or not bool(publish_folder_url.strip()),
+    help="Does not publish, upload, or modify any HeyGen project.",
+)
+if audit_button:
+    audit_history: list[str] = []
+
+    def on_audit_status(message: str):
+        audit_history.append(message)
+        audit_status_box.markdown("  \n".join(audit_history[-8:]))
+
+    publisher = _reload_publisher_for_run()
+    try:
+        with st.spinner("Reading every ProjectCard from the configured course folder DOM…"):
+            folder_scan = publisher.scan_course_folder_dom(
+                publish_folder_url,
+                on_status=on_audit_status,
+                timeout_ms=300_000,
+            )
+            submission_audit = publisher.audit_submitted_decks(
+                submitted_file_keys,
+                folder_scan,
+            )
+    except Exception as e:
+        st.error(f"Submission verification could not start: {e}")
+    else:
+        stored_audit = {"context": audit_context, "result": submission_audit}
+        st.session_state["_submission_audit"] = stored_audit
+
+if stored_audit:
+    submission_audit = stored_audit["result"]
+    audit_metrics = st.columns(5)
+    audit_metrics[0].metric("Verified present", submission_audit.count("verified"))
+    audit_metrics[1].metric("Still Draft", submission_audit.count("draft"))
+    audit_metrics[2].metric("Missing", submission_audit.count("missing"))
+    audit_metrics[3].metric("Failed", submission_audit.count("failed"))
+    audit_metrics[4].metric(
+        "Uncertain",
+        submission_audit.count("ambiguous") + submission_audit.count("unverified"),
+    )
+    if not submission_audit.scan_complete:
+        st.warning(
+            "The course folder DOM did not reach HeyGen's visible end marker. "
+            "No local deck was classified as missing or made resettable."
+        )
+    elif not submission_audit.folder_match_confirmed:
+        st.warning(
+            "The folder scan completed, but none of the locally submitted filenames matched "
+            "a HeyGen project title. Verify that this course has the correct HeyGen folder URL; "
+            "nothing was classified as missing."
+        )
+    elif submission_audit.count("missing"):
+        st.error(
+            f"{submission_audit.count('missing')} locally submitted deck(s) were not found "
+            "in the complete HeyGen folder scan."
+        )
+    elif submission_audit.count("ambiguous") or submission_audit.count("unverified"):
+        st.warning("Every result needs review before the local progress state can be trusted.")
+    else:
+        st.success("Every locally submitted deck has a matching project in HeyGen.")
+
+    if submission_audit.count("draft"):
+        st.warning(
+            f"{submission_audit.count('draft')} matching project(s) still show Draft. "
+            "Use the publishing action below; do not re-upload those PPTX files."
+        )
+    if submission_audit.count("failed"):
+        st.error(f"{submission_audit.count('failed')} matching HeyGen project(s) show a failure state.")
+
+    problem_rows = [row for row in submission_audit.rows if row.result != "verified"]
+    display_rows = problem_rows or submission_audit.rows
+    with st.expander(
+        "Review verification results"
+        + (f" ({len(problem_rows)} needing attention)" if problem_rows else ""),
+        expanded=bool(problem_rows),
+    ):
+        st.dataframe(
+            [
+                {
+                    "local_deck": row.deck_key,
+                    "result": row.result,
+                    "heygen_title": row.heygen_title,
+                    "heygen_status": row.heygen_status,
+                    "note": row.note,
+                }
+                for row in display_rows
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+    missing_keys = [
+        row.deck_key for row in submission_audit.rows if row.result == "missing"
+    ]
+    if st.button(
+        f"Reset {len(missing_keys)} clearly missing deck(s) to pending",
+        disabled=(
+            not submission_audit.scan_complete
+            or not submission_audit.folder_match_confirmed
+            or not missing_keys
+        ),
+        help="Only exact non-matches from a proven complete scan are eligible.",
+    ):
+        st.session_state.progress = progress.unmark_many(dir_path, data, missing_keys)
+        st.session_state.pop("_submission_audit", None)
+        st.rerun()
+
+st.divider()
+
+st.subheader("📣 Publish existing HeyGen drafts")
+st.caption(
+    "Checks the configured HeyGen Projects folder once, opens every item whose "
+    "current status is Draft, and submits it at this course's resolution."
+)
+st.code(publish_folder_url or "(no HeyGen folder configured)", language=None)
+publish_status_box = st.empty()
+publish_button = st.button(
+    (
+        "📣 Publish all current drafts"
+        if really_submit
+        else "🧪 Test draft publishing (do not Submit)"
+    ),
+    disabled=not bool(publish_folder_url.strip()),
+    help=(
+        "Publishes every Draft card found across the complete folder grid."
+        if really_submit
+        else "Opens and configures every Draft, but stops before Submit."
+    ),
+)
+if publish_button:
+    st.session_state.pop("_submission_audit", None)
+    publish_history: list[str] = []
+
+    def on_publish_status(message: str):
+        publish_history.append(message)
+        publish_status_box.markdown("  \n".join(publish_history[-8:]))
+
+    publisher = _reload_publisher_for_run()
+    try:
+        with st.spinner("Checking the HeyGen folder and processing drafts in a background tab…"):
+            publish_batch = publisher.publish_folder_drafts(
+                publish_folder_url,
+                resolution=resolution,
+                dry_run=not really_submit,
+                on_status=on_publish_status,
+            )
+    except Exception as e:
+        st.error(f"Draft publishing could not start: {e}")
+    else:
+        if publish_batch.discovered == 0:
+            st.success("No Draft items found in that HeyGen folder.")
+        else:
+            successful = sum(1 for result in publish_batch.results if result.ok)
+            if publish_batch.failed:
+                st.error(
+                    f"Processed {len(publish_batch.results)} draft(s): "
+                    f"{successful} succeeded, {publish_batch.failed} failed."
+                )
+            elif really_submit:
+                st.success(f"Submitted {publish_batch.submitted} draft(s) for rendering.")
+            else:
+                st.success(
+                    f"Dry run completed for {successful} draft(s); no Submit buttons were clicked."
+                )
+            for result in publish_batch.results:
+                icon = "✅" if result.ok else "❌"
+                with st.expander(f"{icon} {result.title} — {result.message}"):
+                    st.code("\n".join(result.steps) or "(no steps recorded)")
+                    st.markdown(f"[Open draft in HeyGen]({result.url})")
+        st.caption(f"📄 Full run log: `{log_path()}`")
+
+st.divider()
+
 if not pptx_files:
     st.warning(f"No .pptx files found in {dir_path}")
     st.stop()
 
-all_keys = [progress.rel_key(dir_path, f) for f in pptx_files]
+all_keys = all_file_keys
 notes_validation = {str(f): _validate_deck_notes(f) for f in pptx_files}
 invalid_notes = {
     path: result
@@ -704,6 +934,100 @@ with st.expander("View speaker-notes report", expanded=bool(invalid_notes)):
         st.dataframe(fix_rows, width="stretch", hide_index=True)
     else:
         st.dataframe(notes_report_rows, width="stretch", hide_index=True)
+
+st.divider()
+
+st.subheader("♻️ Complete course until verified")
+st.caption(
+    "Processes every deck that is not yet submitted, retries recoverable failures until "
+    "the full local course is submitted, then scans the complete HeyGen folder and "
+    "re-uploads only proven-missing PPTX files. Draft publishing remains separate."
+)
+completion_status_box = st.empty()
+completion_disabled_reason = None
+if not really_submit:
+    completion_disabled_reason = "Turn on Actually submit."
+elif invalid_notes:
+    completion_disabled_reason = f"Fix speaker notes in {len(invalid_notes)} deck(s) first."
+elif not publish_folder_url.strip():
+    completion_disabled_reason = "Configure the HeyGen Projects folder URL."
+
+complete_course_button = st.button(
+    f"♻️ Submit and verify all {len(pptx_files)} course deck(s)",
+    type="primary",
+    disabled=completion_disabled_reason is not None,
+    help=completion_disabled_reason or (
+        "Runs until every recoverable deck succeeds, then validates the folder and "
+        "uploads exact missing matches. Does not publish existing Drafts."
+    ),
+)
+if completion_disabled_reason:
+    st.caption(completion_disabled_reason)
+
+if complete_course_button:
+    completion_history: list[str] = []
+
+    def on_completion_status(message: str):
+        completion_history.append(message)
+        completion_status_box.markdown("  \n".join(completion_history[-10:]))
+
+    recovery_runner = _reload_recovery_for_run()
+    try:
+        with st.spinner(
+            "Completing the course, then reconciling every PPTX against HeyGen…"
+        ):
+            completion_result = recovery_runner.complete_course_until_verified(
+                dir_path,
+                pptx_files,
+                st.session_state.progress,
+                publish_folder_url,
+                parallel=parallel,
+                max_workers=max_workers,
+                tab_open_delay_seconds=tab_open_delay_seconds,
+                on_status=on_completion_status,
+                max_attempts=None,
+            )
+    except Exception as e:
+        st.error(f"Course completion could not continue: {e}")
+    else:
+        st.session_state.progress = completion_result.progress_data
+        data = completion_result.progress_data
+        st.session_state["_course_completion_result"] = completion_result
+        if completion_result.recovery is not None:
+            st.session_state["_submission_audit"] = {
+                "context": (
+                    str(dir_path),
+                    publish_folder_url.strip(),
+                    tuple(sorted(all_file_keys)),
+                ),
+                "result": completion_result.recovery.final_audit,
+            }
+        if completion_result.ok:
+            st.success(completion_result.message)
+        else:
+            st.error(completion_result.message)
+        st.write(
+            f"Submission attempts: **{completion_result.submission_attempts}** · "
+            f"newly submitted/reconciled: **{len(completion_result.submitted_keys)}**"
+        )
+        if completion_result.recovery is not None:
+            st.write(
+                f"Missing after initial validation: "
+                f"**{completion_result.recovery.initial_audit.count('missing')}** · "
+                f"recovered: **{len(completion_result.recovery.recovered_keys)}** · "
+                f"missing after final validation: "
+                f"**{completion_result.recovery.final_audit.count('missing')}**"
+            )
+        if completion_result.blocked_keys:
+            st.dataframe(
+                [
+                    {"deck": key, "reason": reason}
+                    for key, reason in sorted(completion_result.blocked_keys.items())
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+        st.caption(f"📄 Full run log: `{log_path()}`")
 
 st.divider()
 
@@ -860,13 +1184,19 @@ if autopilot:
         (
             f"Autopilot runs up to {autopilot_batch_size} lecture(s) at a time, "
             f"opens tabs {tab_open_delay_seconds:g}s apart, skips already-submitted lectures, "
-            "and saves each completed batch immediately."
+            "saves each completed batch immediately, then starts a new round containing "
+            "only the failed lectures."
         )
         if parallel
         else (
             "Autopilot runs sequentially, skips already-submitted lectures, "
-            "and marks each successful lecture done immediately."
+            "marks each successful lecture done immediately, then retries failures only "
+            "after the full round finishes."
         )
+    )
+    st.caption(
+        "When the whole course reaches 100% submitted, Autopilot automatically runs the "
+        "course-folder DOM reconciliation and re-uploads proven-missing PPTX files."
     )
 else:
     autopilot_limit = len(selected)
@@ -939,12 +1269,18 @@ if run:
         prog = st.session_state.progress
         key = progress.rel_key(dir_path, r.pptx)
         if r.ok:
-            prog = progress.mark_submitted(dir_path, prog, key, source="auto", message=r.message)
+            if not config.SUBMIT_DRY_RUN:
+                prog = progress.mark_submitted(
+                    dir_path, prog, key, source="auto", message=r.message
+                )
         else:
             prog = progress.mark_failed(dir_path, prog, key, source="auto", message=r.message)
         st.session_state.progress = prog
 
     results = []
+    autopilot_round_count = 0
+    autopilot_blocked: dict[str, str] = {}
+    autopilot_recovery_result = None
     agent = _reload_agent_for_run()
     st.caption(
         "Automation runtime: "
@@ -955,12 +1291,6 @@ if run:
         interval_seconds = float(autopilot_interval_min) * 60
         last_start = None
         batch_size = min(max_workers, len(run_paths)) if parallel else 1
-        batches = agent.autopilot_batches(
-            run_paths,
-            parallel=parallel,
-            max_workers=max_workers,
-            interval_seconds=interval_seconds,
-        )
         spinner_msg = (
             (
                 f"Autopilot running {batch_size} tabs at a time"
@@ -975,57 +1305,183 @@ if run:
             else "Autopilot running… keep Chrome visible."
         )
         with st.spinner(spinner_msg):
-            for batch_idx, batch_paths in enumerate(batches, start=1):
-                if last_start is not None and interval_seconds > 0:
-                    wait_until = last_start + interval_seconds
-                    while True:
-                        remaining = wait_until - time.time()
-                        if remaining <= 0:
-                            break
-                        mins, secs = divmod(int(remaining), 60)
-                        wait_box.info(
-                            f"Autopilot waiting {mins}m {secs:02d}s before batch {batch_idx}/{len(batches)}."
+            round_paths = list(run_paths)
+            while round_paths:
+                autopilot_round_count += 1
+                current_round = autopilot_round_count
+                round_results = []
+                round_batch_size = min(max_workers, len(round_paths)) if parallel else 1
+                batches = agent.autopilot_batches(
+                    round_paths,
+                    parallel=parallel,
+                    max_workers=max_workers,
+                    interval_seconds=interval_seconds,
+                )
+                wait_box.info(
+                    f"Autopilot round {current_round}: {len(round_paths)} deck(s), "
+                    f"{len(batches)} batch(es)."
+                )
+                for batch_idx, batch_paths in enumerate(batches, start=1):
+                    if last_start is not None and interval_seconds > 0:
+                        wait_until = last_start + interval_seconds
+                        while True:
+                            remaining = wait_until - time.time()
+                            if remaining <= 0:
+                                break
+                            mins, secs = divmod(int(remaining), 60)
+                            wait_box.info(
+                                f"Round {current_round}: waiting {mins}m {secs:02d}s "
+                                f"before batch {batch_idx}/{len(batches)}."
+                            )
+                            time.sleep(min(30, max(1, remaining)))
+                    for path in batch_paths:
+                        placeholders[path].markdown(
+                            f"**{Path(path).name}** — ▶️ round {current_round}, "
+                            f"batch {batch_idx}/{len(batches)}"
                         )
-                        time.sleep(min(30, max(1, remaining)))
-                wait_box.empty()
-                for path in batch_paths:
-                    placeholders[path].markdown(
-                        f"**{Path(path).name}** — ▶️ starting batch {batch_idx}/{len(batches)}"
+                    last_start = time.time()
+                    try:
+                        batch_results = agent.process_files(
+                            batch_paths,
+                            on_status=on_status,
+                            parallel=parallel,
+                            max_workers=round_batch_size,
+                            tab_open_delay_seconds=tab_open_delay_seconds,
+                            on_result=save_result,
+                        )
+                    except Exception as e:
+                        batch_results = [
+                            agent.JobResult(
+                                pptx=path,
+                                ok=False,
+                                message=str(e),
+                                steps=[f"❌ Failed: {e}"],
+                            )
+                            for path in batch_paths
+                        ]
+                        for result in batch_results:
+                            save_result(result)
+                        for path in batch_paths:
+                            on_status(path, f"❌ Failed: {e}")
+                    results.extend(batch_results)
+                    round_results.extend(batch_results)
+                    for result in batch_results:
+                        if result.ok:
+                            placeholders[result.pptx].markdown(
+                                f"**{Path(result.pptx).name}** — ✅ submitted in round {current_round}"
+                            )
+                        else:
+                            placeholders[result.pptx].markdown(
+                                f"**{Path(result.pptx).name}** — ❌ failed in round {current_round}; "
+                                "waiting for round to finish"
+                            )
+
+                retry_paths = agent.autopilot_retry_paths(round_results)
+                uncertain_results = []
+                for result in round_results:
+                    if result.ok:
+                        continue
+                    key = progress.rel_key(dir_path, result.pptx)
+                    if "speaker notes" in result.message.casefold():
+                        autopilot_blocked[key] = result.message
+                    elif any("clicking Submit" in step for step in result.steps):
+                        uncertain_results.append(result)
+
+                if uncertain_results:
+                    wait_box.info(
+                        f"Round {current_round} finished; reconciling "
+                        f"{len(uncertain_results)} uncertain Submit result(s) before retrying."
                     )
-                last_start = time.time()
+                    time.sleep(8)
+                    live_publisher = _reload_publisher_for_run()
+                    try:
+                        uncertain_scan = live_publisher.scan_course_folder_dom(
+                            publish_folder_url,
+                            on_status=lambda message: wait_box.info(message),
+                            timeout_ms=300_000,
+                        )
+                        uncertain_keys = [
+                            progress.rel_key(dir_path, result.pptx)
+                            for result in uncertain_results
+                        ]
+                        uncertain_audit = live_publisher.audit_submitted_decks(
+                            uncertain_keys,
+                            uncertain_scan,
+                            trusted_folder=True,
+                        )
+                    except Exception as e:
+                        for result in uncertain_results:
+                            key = progress.rel_key(dir_path, result.pptx)
+                            autopilot_blocked[key] = f"Submit result uncertain; reconciliation failed: {e}"
+                    else:
+                        result_by_key = {
+                            progress.rel_key(dir_path, result.pptx): result
+                            for result in uncertain_results
+                        }
+                        for row in uncertain_audit.rows:
+                            result = result_by_key[row.deck_key]
+                            if row.result in {"verified", "draft"}:
+                                st.session_state.progress = progress.mark_submitted(
+                                    dir_path,
+                                    st.session_state.progress,
+                                    row.deck_key,
+                                    source="recovery",
+                                    message="Found in HeyGen after an uncertain Submit result.",
+                                )
+                                placeholders[result.pptx].markdown(
+                                    f"**{Path(result.pptx).name}** — ✅ found in HeyGen after reconciliation"
+                                )
+                            else:
+                                autopilot_blocked[row.deck_key] = (
+                                    "Submit was clicked but the deck was not found; automatic retry "
+                                    "suppressed to avoid a duplicate."
+                                )
+
+                # The entire round has completed before any failed path enters
+                # the next round. Preserve input order and remove duplicates.
+                round_paths = list(dict.fromkeys(retry_paths))
+                if round_paths:
+                    wait_box.warning(
+                        f"Round {current_round} complete: {len(round_paths)} failed deck(s) "
+                        "will form the next round."
+                    )
+                    if interval_seconds <= 0:
+                        time.sleep(3)
+
+            latest_progress = st.session_state.progress
+            course_fully_submitted = all(
+                progress.get_status(latest_progress, key)["status"] == "submitted"
+                for key in all_file_keys
+            )
+            if course_fully_submitted and not autopilot_blocked and really_submit:
+                wait_box.info(
+                    "All course decks are submitted; starting course-folder DOM reconciliation."
+                )
+                recovery_runner = _reload_recovery_for_run()
                 try:
-                    batch_results = agent.process_files(
-                        batch_paths,
-                        on_status=on_status,
+                    autopilot_recovery_result = recovery_runner.recover_missing_uploads(
+                        dir_path,
+                        pptx_files,
+                        latest_progress,
+                        publish_folder_url,
                         parallel=parallel,
-                        max_workers=batch_size,
+                        max_workers=max_workers,
                         tab_open_delay_seconds=tab_open_delay_seconds,
-                        on_result=save_result,
+                        on_status=lambda message: wait_box.info(message),
+                        max_attempts=None,
                     )
                 except Exception as e:
-                    batch_results = [
-                        agent.JobResult(
-                            pptx=path,
-                            ok=False,
-                            message=str(e),
-                            steps=[f"❌ Failed: {e}"],
-                        )
-                        for path in batch_paths
-                    ]
-                    for result in batch_results:
-                        save_result(result)
-                    for path in batch_paths:
-                        on_status(path, f"❌ Failed: {e}")
-                results.extend(batch_results)
-                for result in batch_results:
-                    if result.ok:
-                        placeholders[result.pptx].markdown(
-                            f"**{Path(result.pptx).name}** — ✅ submitted and marked done"
-                        )
-                    else:
-                        placeholders[result.pptx].markdown(
-                            f"**{Path(result.pptx).name}** — ❌ failed and marked failed"
-                        )
+                    autopilot_blocked["course_reconciliation"] = str(e)
+                else:
+                    st.session_state.progress = autopilot_recovery_result.progress_data
+                    st.session_state["_submission_audit"] = {
+                        "context": (
+                            str(dir_path),
+                            publish_folder_url.strip(),
+                            tuple(sorted(all_file_keys)),
+                        ),
+                        "result": autopilot_recovery_result.final_audit,
+                    }
         wait_box.empty()
     else:
         spinner_msg = (
@@ -1059,8 +1515,55 @@ if run:
 
     st.divider()
     st.subheader("Results")
-    ok = sum(1 for r in results if r.ok)
-    st.write(f"**{ok}/{len(results)} submitted successfully**")
+    if autopilot:
+        final_selected_submitted = sum(
+            1
+            for path in run_paths
+            if progress.get_status(
+                st.session_state.progress,
+                progress.rel_key(dir_path, path),
+            )["status"] == "submitted"
+        )
+        st.write(
+            f"**{final_selected_submitted}/{len(run_paths)} selected decks submitted** "
+            f"after **{autopilot_round_count} round(s)** "
+            f"({len(results)} total processing attempt(s))."
+        )
+        if autopilot_recovery_result is not None:
+            if autopilot_recovery_result.ok:
+                st.success(autopilot_recovery_result.message)
+            else:
+                st.error(autopilot_recovery_result.message)
+            st.write(
+                f"Folder reconciliation recovered "
+                f"**{len(autopilot_recovery_result.recovered_keys)}** missing deck(s); "
+                f"final missing: **{autopilot_recovery_result.final_audit.count('missing')}**."
+            )
+        elif final_selected_submitted == len(run_paths):
+            remaining_course = sum(
+                1
+                for key in all_file_keys
+                if progress.get_status(st.session_state.progress, key)["status"] != "submitted"
+            )
+            if remaining_course:
+                st.info(
+                    f"This Autopilot queue succeeded. Course reconciliation will run after "
+                    f"the remaining {remaining_course} course deck(s) are submitted."
+                )
+        if autopilot_blocked:
+            st.error(f"{len(autopilot_blocked)} item(s) require attention.")
+            st.dataframe(
+                [
+                    {"deck": key, "reason": reason}
+                    for key, reason in sorted(autopilot_blocked.items())
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+        data = st.session_state.progress
+    else:
+        ok = sum(1 for r in results if r.ok)
+        st.write(f"**{ok}/{len(results)} submitted successfully**")
     st.caption(f"📄 Full run log: `{log_path()}`")
     st.caption("Progress saved to the course's .heygen_progress.json — "
               "stats/badges above refresh on your next click.")

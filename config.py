@@ -80,6 +80,14 @@ HEYGEN_URL = os.environ.get(
     "HEYGEN_URL", "https://app.heygen.com/avatar/ppt-to-video"
 )
 
+# Existing HeyGen drafts can be batch-published from this Projects folder via
+# the Streamlit UI. The value from the original standalone workflow remains
+# the default, and each course can save its own override.
+PUBLISH_FOLDER_URL = os.environ.get(
+    "HEYGEN_PUBLISH_FOLDER_URL",
+    "https://app.heygen.com/projects?folder=7b653c844ae94bed817714d4ee7f0e68",
+)
+
 # Folder that holds your course .pptx files. Shown as the default in the UI.
 COURSE_DIR = os.environ.get(
     "HEYGEN_COURSE_DIR", os.path.expanduser("~/Desktop/sucess_plan/CCA-F")
@@ -169,10 +177,9 @@ NEW_TAB_PER_JOB = os.environ.get("HEYGEN_NEW_TAB_PER_JOB", "1") != "0"
 # Autopilot/batches; HeyGen editor tabs are heavy and will otherwise accumulate
 # memory quickly. Set "0" if you need to inspect every completed editor tab.
 CLOSE_TABS_AFTER_JOB = os.environ.get("HEYGEN_CLOSE_TABS_AFTER_JOB", "1") != "0"
-# Bring the automation tab to the foreground before UI steps with animated
-# popovers. Default off so you can keep working in another Chrome tab/window
-# during Autopilot. Set "1" only if HeyGen dropdowns/folder pickers stop
-# rendering while automated tabs are in the background.
+# Legacy compatibility flag used only by manual probe scripts. The production
+# Streamlit automation never calls bring_to_front; jobs must not interrupt the
+# user's work in another application.
 FOCUS_TABS_DURING_JOB = os.environ.get("HEYGEN_FOCUS_TABS_DURING_JOB", "0") != "0"
 
 # Process multiple decks CONCURRENTLY, each in its own tab (own CDP connection
@@ -223,8 +230,9 @@ LOG_DIR = os.environ.get(
 LOG_FILE = os.environ.get("HEYGEN_LOG_FILE", "heygen_agent.log")
 LOG_LEVEL = os.environ.get("HEYGEN_LOG_LEVEL", "INFO")           # file level
 # Single capped file measured in LINES: once it grows past LOG_MAX_LINES the
-# OLDEST lines are dropped in place (no backups accumulate, no 1000s of lines).
-LOG_MAX_LINES = int(os.environ.get("HEYGEN_LOG_MAX_LINES", "500"))
+# OLDEST lines are dropped in place. Keep enough history for a complete batch
+# plus structured diagnostics and its final success-rate summary.
+LOG_MAX_LINES = int(os.environ.get("HEYGEN_LOG_MAX_LINES", "5000"))
 # Console handler: on by default but only WARNING+ (set to INFO for verbose CLI
 # runs; the file always has the full INFO stream). Set to "0" to silence stdout.
 LOG_TO_CONSOLE = os.environ.get("HEYGEN_LOG_TO_CONSOLE", "1") != "0"

@@ -33,6 +33,7 @@ Schema:
       },
       "settings": {
         "dest_subpath": "ccfa/s8",     # path under "arjun", slash-separated
+        "publish_folder_url": "https://app.heygen.com/projects?folder=...",
         "resolution": "4k",
         "parallel": true,
         "max_workers": 3,
@@ -75,6 +76,7 @@ PROGRESS_FILENAME = ".heygen_progress.json"
 # the same as the app always did, until you change something for it.
 DEFAULT_SETTINGS = {
     "dest_subpath": "/".join(config.DEST_FOLDERS[1:]) if len(config.DEST_FOLDERS) > 1 else "ccfa/s8",
+    "publish_folder_url": config.PUBLISH_FOLDER_URL,
     "resolution": config.RESOLUTION,
     "parallel": config.PARALLEL_JOBS,
     "max_workers": config.MAX_PARALLEL,
